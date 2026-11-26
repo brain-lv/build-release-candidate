@@ -1,16 +1,29 @@
 {
   "name": "build-release-candidate",
   "version": "1.0.0",
-  "description": "",
+  "description": "GitHub Action that builds clean release candidate branches by pattern-based cherry-picking with automatic conflict pruning",
+  "author": "Edgars Grinvalds",
+  "license": "GPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/brain-lv/build-release-candidate.git"
+  },
+  "bugs": {
+    "url": "https://github.com/brain-lv/build-release-candidate/issues"
+  },
+  "homepage": "https://github.com/brain-lv/build-release-candidate#readme",
+  "keywords": [
+    "github-action",
+    "release",
+    "cherry-pick",
+    "release-candidate"
+  ],
   "main": "dist/index.js",
   "scripts": {
-    "build": "esbuild src/index.ts --bundle --platform=node --target=node24 --outfile=dist/index.js",
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node24 --outfile=dist/index.js --legal-comments=none && node scripts/third-party-licenses.mjs",
     "test": "jest",
     "test:watch": "jest --watch"
   },
-  "keywords": [],
-  "author": "",
-  "license": "GPL-3.0-only",
   "dependencies": {
     "@actions/core": "^3.0.1",
     "@actions/exec": "^3.0.0",

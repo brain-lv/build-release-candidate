@@ -10,6 +10,8 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - 'README.md'
+      - 'LICENSE'
+      - 'scripts/**'
 
 jobs:
   build-and-publish:
@@ -30,6 +32,9 @@ jobs:
       - name: Clean install
         run: npm ci
 
+      - name: Test
+        run: npm test
+
       - name: Build
         run: npm run build
 
@@ -44,6 +49,7 @@ jobs:
           cp -r dist ../release-artifacts/
           cp action.yml ../release-artifacts/
           cp README.md ../release-artifacts/
+          cp LICENSE ../release-artifacts/
           rm -rf dist node_modules
           
 
@@ -61,7 +67,7 @@ jobs:
           cp -r ../release-artifacts/* .
 
           # 6. Commit and Push the Branch
-          git add dist action.yml README.md
+          git add dist action.yml README.md LICENSE
           git commit -m "🚀 Release $VERSION"
           git push origin releases/v1
 

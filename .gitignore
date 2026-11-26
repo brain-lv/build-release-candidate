@@ -1,3 +1,4 @@
 /node_modules
 /mock_jira-repo
 /mock-jira-remote.git
+/dist

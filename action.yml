@@ -33,6 +33,25 @@ inputs:
     description: 'Template for branch name. Placeholders: {uuid}, {date}, {time}, {buildnumber}'
     required: false
     default: 'candidate/{uuid}'
+  conflict-recovery:
+    description: 'When "true", conflicts open a recovery pull request, resolutions are learned once it is merged, and learned resolutions are applied automatically on later builds. Requires pull-requests: write.'
+    required: false
+    default: 'false'
+  resolution-branch:
+    description: 'Branch that stores learned conflict resolutions (rerere cache, exact resolutions, records).'
+    required: false
+    default: 'build-rc/resolutions'
+  conflict-branch-prefix:
+    description: 'Prefix for recovery branches: {prefix}/{key}-{sha}-{build}/merge|target|base'
+    required: false
+    default: 'conflict'
+outputs:
+  candidate-branch:
+    description: 'Name of the pushed release candidate branch'
+  auto-resolved:
+    description: 'Number of commits applied using learned conflict resolutions (conflict-recovery only)'
+  recovery-prs:
+    description: 'JSON array of recovery pull request URLs for this build (conflict-recovery only)'
 runs:
   using: 'node24'
   main: 'dist/index.js'

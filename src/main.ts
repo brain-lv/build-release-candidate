@@ -1,8 +1,28 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Edgars Grinvalds
+
 import * as core from '@actions/core';
 import * as github from '@actions/github';
 import * as exec from '@actions/exec';
 import * as fs from 'fs';
 import * as crypto from 'crypto';
+import { autoResolve, harvest, recover, PullRequestApi, PullRequestInfo, ResolutionStore } from './recovery';
+
+function pullRequestApi(octokit: ReturnType<typeof github.getOctokit>, owner: string, repo: string): PullRequestApi {
+    const toInfo = (d: { number: number; html_url: string; state: string; merged_at: string | null }): PullRequestInfo => ({
+        number: d.number,
+        url: d.html_url,
+        state: d.state === 'open' ? 'open' : 'closed',
+        merged: !!d.merged_at,
+    });
+    return {
+        get: async (number) => toInfo((await octokit.rest.pulls.get({ owner, repo, pull_number: number })).data),
+        create: async (p) => toInfo((await octokit.rest.pulls.create({ owner, repo, ...p })).data),
+        comment: async (number, body) => {
+            await octokit.rest.issues.createComment({ owner, repo, issue_number: number, body });
+        },
+    };
+}
 
 async function getCommitFiles(hash: string): Promise<string[]> {
     let output = '';
@@ -44,6 +64,9 @@ export async function run(): Promise<void> {
         const testWorkflowId = core.getInput('test-workflow-id');
         const keyUrlTemplate = core.getInput('key-url'); 
         const branchNameTemplate = core.getInput('candidate-branch-name') || 'candidate/{uuid}';
+        const conflictRecovery = core.getInput('conflict-recovery') === 'true';
+        const resolutionBranch = core.getInput('resolution-branch') || 'build-rc/resolutions';
+        const conflictBranchPrefix = core.getInput('conflict-branch-prefix') || 'conflict';
 
         core.info('Running pre-flight validations...');
 
@@ -88,6 +111,21 @@ export async function run(): Promise<void> {
         await exec.exec('git', ['config', 'user.email', 'github-actions[bot]@users.noreply.github.com']);
         await exec.exec('git', ['fetch', '--all']);
 
+        const buildNum = process.env.GITHUB_RUN_NUMBER || '0';
+        const log = { info: core.info, warning: core.warning };
+        let store: ResolutionStore | null = null;
+        const prs = pullRequestApi(octokit, owner, repo);
+        if (conflictRecovery) {
+            core.startGroup('Conflict recovery: loading learned resolutions');
+            store = await ResolutionStore.load(
+                { cwd: process.cwd(), remote: 'origin', cacheBranch: resolutionBranch, branchPrefix: conflictBranchPrefix, buildNumber: buildNum },
+                log,
+            );
+            const learned = await harvest(store, prs, log);
+            if (learned > 0) await store.save(`Learn ${learned} resolution(s) (build #${buildNum})`);
+            core.endGroup();
+        }
+
         let mergeBase = '';
         await exec.exec('git', ['merge-base', `origin/${targetBranch}`, `origin/${sourceBranch}`], {
             listeners: { stdout: (data: Buffer) => mergeBase += data.toString() }
@@ -113,10 +151,8 @@ export async function run(): Promise<void> {
 
         const runUuid = crypto.randomUUID();
         const dateObj = new Date();
-        const dateStr = dateObj.toISOString().split('T')[0];
-        const timeStr = dateObj.toTimeString().split(' ')[0].replace(/:/g, '-'); 
-        const buildNum = process.env.GITHUB_RUN_NUMBER || '0';
-
+        const dateStr = dateObj.toISOString().slice(0, 10);
+        const timeStr = dateObj.toTimeString().slice(0, 8).replace(/:/g, '-'); 
         const candidateBranch = branchNameTemplate
             .replace('{uuid}', runUuid)
             .replace('{date}', dateStr)
@@ -168,17 +204,61 @@ export async function run(): Promise<void> {
                         summary.applied.push(commit);
                         hasPendingChangesToTest = true;
                     } catch (error) {
-                        core.warning(`🚨 Merge conflict on ${commit.shortHash}. Analyzing dependencies and pruning keys...`);
-                        
                         const conflictedFiles = await getConflictedFiles();
-                        
-                        const conflictBranch = `conflict-data/${commit.shortHash}-${runUuid}`;
-                        await exec.exec('git', ['cherry-pick', '--abort']);
-                        await exec.exec('git', ['checkout', '-b', conflictBranch]);
-                        await exec.exec('git', ['cherry-pick', '-n', commit.hash], { ignoreReturnCode: true });
-                        await exec.exec('git', ['commit', '-am', `Conflict data for ${commit.hash}`], { ignoreReturnCode: true });
-                        await exec.exec('git', ['push', '-u', 'origin', conflictBranch], { ignoreReturnCode: true });
-                        
+
+                        if (store) {
+                            const auto = await autoResolve(process.cwd(), store);
+                            if (auto.remaining.length === 0 && auto.resolved.length > 0) {
+                                try {
+                                    // --allow-empty: a learned resolution may leave nothing to change (e.g. a file deleted on release); keep the ticket's commit anyway.
+                                    await exec.exec('git', ['commit', '--allow-empty', '--no-edit', '--no-verify', '--cleanup=strip'], cherryPickOptions);
+                                    core.info(`🤖 Auto-resolved ${commit.shortHash} from learned resolutions: ${auto.resolved.map(r => `${r.path} (${r.via})`).join(', ')}`);
+                                    summary.applied.push({ ...commit, autoResolved: auto.resolved });
+                                    hasPendingChangesToTest = true;
+                                    continue;
+                                } catch (e) {
+                                    core.warning(`Learned resolution for ${commit.shortHash} could not be committed; treating it as a conflict.`);
+                                }
+                            } else if (auto.resolved.length > 0) {
+                                core.info(`Learned resolutions covered ${auto.resolved.length} of ${auto.resolved.length + auto.remaining.length} conflicted files.`);
+                            }
+                        }
+
+                        core.warning(`🚨 Merge conflict on ${commit.shortHash}. Analyzing dependencies and pruning keys...`);
+
+                        let conflictBranch = `conflict-data/${commit.shortHash}-${runUuid}`;
+                        let recovery: { pr: number; prUrl: string; action: string } | null = null;
+
+                        if (store) {
+                            let candidateHead = '';
+                            await exec.exec('git', ['rev-parse', 'HEAD'], {
+                                listeners: { stdout: (data: Buffer) => candidateHead += data.toString() },
+                                silent: true
+                            });
+                            await exec.exec('git', ['cherry-pick', '--abort']);
+                            try {
+                                const outcome = await recover(store, prs, {
+                                    a: candidateHead.trim(),
+                                    b: commit.hash,
+                                    subject: commit.msg,
+                                    keys: [...matchedPrefixes, ...matchedSuffixes, ...matchedRegexes],
+                                    files: conflictedFiles,
+                                }, log);
+                                conflictBranch = `${outcome.record.branchBase}/target`;
+                                recovery = { pr: outcome.record.pr, prUrl: outcome.record.prUrl, action: outcome.action };
+                            } catch (e: any) {
+                                core.warning(`Could not open a recovery pull request for ${commit.shortHash}: ${e.message}`);
+                            }
+                        }
+
+                        if (!recovery) {
+                            if (!store) await exec.exec('git', ['cherry-pick', '--abort']);
+                            await exec.exec('git', ['checkout', '-b', conflictBranch]);
+                            await exec.exec('git', ['cherry-pick', '-n', commit.hash], { ignoreReturnCode: true });
+                            await exec.exec('git', ['commit', '-am', `Conflict data for ${commit.hash}`], { ignoreReturnCode: true });
+                            await exec.exec('git', ['push', '-u', 'origin', conflictBranch], { ignoreReturnCode: true });
+                        }
+
                         const potentialFixes = [];
                         for (const skipped of summary.skipped) {
                             const intersection = skipped.files.filter((f: string) => conflictedFiles.includes(f));
@@ -200,7 +280,8 @@ export async function run(): Promise<void> {
                             files: conflictedFiles,
                             potentialFixes: potentialFixes,
                             droppedKeys: droppedKeys,
-                            conflictBranch: conflictBranch 
+                            conflictBranch: conflictBranch,
+                            recovery: recovery
                         });
 
                         prefixKeys = prefixKeys.filter(k => !matchedPrefixes.includes(k));
@@ -269,6 +350,12 @@ export async function run(): Promise<void> {
 
         await exec.exec('git', ['push', '-u', 'origin', candidateBranch]);
         core.setOutput('candidate-branch', candidateBranch);
+
+        if (store) {
+            await store.save(`Update conflict records (build #${buildNum})`);
+            core.setOutput('auto-resolved', String(finalSummary.applied.filter((c: any) => c.autoResolved).length));
+            core.setOutput('recovery-prs', JSON.stringify(finalConflicts.filter(c => c.recovery).map(c => c.recovery.prUrl)));
+        }
         
         await publishSummary(finalSummary, finalConflicts, candidateBranch, runUuid, testWorkflowId, allInitialKeys, keyUrlTemplate);
 
@@ -360,7 +447,7 @@ async function publishSummary(summary: any, conflicts: any[], candidateBranch: s
     };
 
     const mapCommitList = (arr: any[]) => arr.length > 0 
-        ? arr.map(c => `<div class="commit-item"><a href="${commitBaseUrl}/${c.hash}" target="_blank" class="commit-link"><code>${c.shortHash}</code></a> ${c.msg}</div>`).join('') 
+        ? arr.map(c => `<div class="commit-item"><a href="${commitBaseUrl}/${c.hash}" target="_blank" class="commit-link"><code>${c.shortHash}</code></a> ${c.msg}${c.autoResolved ? ` <span class="badge badge-auto" title="${c.autoResolved.map((r: any) => `${r.path} (${r.via})`).join(', ')}">Auto-resolved</span>` : ''}</div>`).join('')
         : '<div class="empty">None</div>';
 
     const mapSkippedCommitList = (arr: any[]) => arr.length > 0 
@@ -387,6 +474,7 @@ async function publishSummary(summary: any, conflicts: any[], candidateBranch: s
                     <strong>🚨 Pipeline Reset - Bad Keys Pruned: ${formatKeys(c.droppedKeys)}</strong>
                     <br>
                     <small>Conflict on: <a href="${commitBaseUrl}/${c.hash}" target="_blank" class="commit-link"><code>${c.shortHash}</code></a> ${c.msg}</small>
+                    ${c.recovery ? `<small>Recovery PR: <a href="${c.recovery.prUrl}" target="_blank" class="commit-link"><code>#${c.recovery.pr}</code></a> (${c.recovery.action})</small>` : ''}
                 </div>
                 <div class="conflict-body">
                     <div class="files-column">
@@ -446,6 +534,7 @@ async function publishSummary(summary: any, conflicts: any[], candidateBranch: s
         .badge-ignored { background: #e1e4e8; color: #586069; }
         .badge-conflict { background: #ffdce0; color: #b31d28; }
         .badge-failed { background: #fff5b1; color: #b08800; }
+        .badge-auto { background: #ddf4ff; color: #0969da; }
         
         .conflict-card { border: 1px solid #d73a49; border-radius: 6px; margin: 15px 0 15px 0; overflow: hidden; }
         .commit-header { background: #ffeef0; padding: 10px 15px; border-bottom: 1px solid #d73a49; color: #b31d28; font-family: monospace;}
@@ -505,6 +594,7 @@ async function publishSummary(summary: any, conflicts: any[], candidateBranch: s
             
             .badge-ignored { background: #30363d; color: #c9d1d9; }
             .badge-conflict { background: #da3633; color: #fff; }
+            .badge-auto { background: #1f6feb; color: #fff; }
             
             .type-full { color: #3fb950; }
             .type-partial { color: #d29922; }

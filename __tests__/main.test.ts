@@ -1,110 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Edgars Grinvalds
+
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+
+// @actions/* are ESM-only; Jest runs CommonJS, so they are replaced wholesale.
+jest.mock('@actions/core', () => ({
+    getInput: jest.fn(),
+    info: jest.fn(),
+    warning: jest.fn(),
+    setFailed: jest.fn(),
+    setOutput: jest.fn(),
+    startGroup: jest.fn(),
+    endGroup: jest.fn(),
+}), { virtual: true });
+jest.mock('@actions/exec', () => ({ exec: jest.fn() }), { virtual: true });
+jest.mock('@actions/github', () => ({ getOctokit: jest.fn(), context: { repo: { owner: 'test-owner', repo: 'test-repo' } } }), { virtual: true });
+
 import * as core from '@actions/core';
 import * as exec from '@actions/exec';
 import * as github from '@actions/github';
 import { run } from '../src/main';
 
-// 1. Mock the GitHub Actions Toolkit
-jest.mock('@actions/core');
-jest.mock('@actions/exec');
-jest.mock('@actions/github');
+const execMock = exec.exec as unknown as jest.Mock;
 
-describe('Smart Jira Rebaser Action', () => {
-    beforeEach(() => {
-        jest.clearAllMocks();
-
-        // Mock GitHub Context
-        Object.defineProperty(github, 'context', {
-            value: {
-                repo: { owner: 'test-owner', repo: 'test-repo' }
-            }
-        });
-
-        // Mock Inputs
-        (core.getInput as jest.Mock).mockImplementation((name: string) => {
-            switch (name) {
-                case 'jira-keys': return 'KEY-1, KEY-2';
-                case 'source-branch': return 'feature-branch';
-                case 'target-branch': return 'main';
-                case 'github-token': return 'fake-token';
-                case 'test-workflow-id': return 'test.yml';
-                default: return '';
-            }
-        });
-
-        // Mock Octokit
-        (github.getOctokit as jest.Mock).mockReturnValue({
-            rest: {
-                actions: {
-                    createWorkflowDispatch: jest.fn(),
-                    listWorkflowRuns: jest.fn(),
-                    getWorkflowRun: jest.fn()
-                }
-            }
-        });
+function mockGit(gitLog: string, conflictOn?: string) {
+    execMock.mockImplementation(async (cmd: string, args: string[], options: any) => {
+        const out = (s: string) => options?.listeners?.stdout?.(Buffer.from(s));
+        if (cmd !== 'git') return 0;
+        if (args[0] === 'ls-remote') out('abc123\trefs/heads/x\n');
+        if (args[0] === 'merge-base') out('base123\n');
+        if (args[0] === 'log') out(gitLog);
+        if (args[0] === 'cherry-pick' && conflictOn && args[1] === conflictOn) throw new Error('Merge conflict');
+        return 0;
     });
+}
 
-    it('should cherry-pick commits containing Jira keys and skip others', async () => {
-        // Mock the exec commands, specifically the git log output
-        (exec.exec as jest.Mock).mockImplementation(async (cmd: string, args: string[], options: any) => {
-            if (cmd === 'git' && args.includes('log')) {
-                // Simulate Git Log Output: One matching commit, one skipped
-                const mockGitLog = "hash1|Mon, 1 Jan 2024|KEY-1: Fix login\nhash2|Tue, 2 Jan 2024|Refactor CSS (no key)\n";
-                if (options && options.listeners && options.listeners.stdout) {
-                    options.listeners.stdout(Buffer.from(mockGitLog));
-                }
-                return 0;
-            }
-            // By default, assume all git commands succeed (no merge conflicts)
-            return 0; 
-        });
+let cwd: string;
+let tmp: string;
 
-        await run();
+beforeEach(() => {
+    jest.clearAllMocks();
+    cwd = process.cwd();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'brc-main-'));
+    process.chdir(tmp); // the report is written to the working directory
+    (core.getInput as jest.Mock).mockImplementation((name: string) => ({
+        'prefix-keys': 'KEY-1, KEY-2',
+        'source-branch': 'dev',
+        'target-branch': 'release',
+        'github-token': 'fake-token',
+    } as Record<string, string>)[name] ?? '');
+    (github.getOctokit as jest.Mock).mockReturnValue({ rest: {} });
+});
 
-        // Assertions
-        expect(core.setFailed).not.toHaveBeenCalled();
-        
-        // Verify we attempted to cherry-pick hash1 (because it has KEY-1)
-        expect(exec.exec).toHaveBeenCalledWith(
-            'git', 
-            ['cherry-pick', 'hash1'], 
-            expect.objectContaining({
-                env: expect.objectContaining({ GIT_COMMITTER_DATE: 'Mon, 1 Jan 2024' })
-            })
-        );
+afterEach(() => {
+    process.chdir(cwd);
+    fs.rmSync(tmp, { recursive: true, force: true });
+});
 
-        // Verify we DID NOT attempt to cherry pick hash2
-        expect(exec.exec).not.toHaveBeenCalledWith(
-            'git', 
-            ['cherry-pick', 'hash2'], 
-            expect.anything()
-        );
+it('cherry-picks commits matching the prefixes and skips others', async () => {
+    mockGit('hash1|Dev|dev@x|2024-01-01T00:00:00Z|KEY-1: Fix login\nhash2|Dev|dev@x|2024-01-02T00:00:00Z|Refactor CSS\n');
 
-        // Verify logging output
-        expect(core.info).toHaveBeenCalledWith(expect.stringContaining('Applying commit: hash1'));
-        expect(core.info).toHaveBeenCalledWith(expect.stringContaining('Skipping commit: hash2'));
-    });
+    await run();
 
-    it('should catch merge conflicts and abort cherry-pick', async () => {
-        (exec.exec as jest.Mock).mockImplementation(async (cmd: string, args: string[], options: any) => {
-            if (cmd === 'git' && args.includes('log')) {
-                const mockGitLog = "hash1|Mon, 1 Jan 2024|KEY-1: Conflict commit\n";
-                if (options && options.listeners && options.listeners.stdout) {
-                    options.listeners.stdout(Buffer.from(mockGitLog));
-                }
-                return 0;
-            }
-            
-            // Simulate a merge conflict specifically on the cherry-pick command
-            if (cmd === 'git' && args.includes('cherry-pick') && args.includes('hash1')) {
-                throw new Error('Merge conflict');
-            }
-            return 0;
-        });
+    expect(core.setFailed).not.toHaveBeenCalled();
+    expect(execMock).toHaveBeenCalledWith('git', ['cherry-pick', 'hash1'],
+        expect.objectContaining({ env: expect.objectContaining({ GIT_COMMITTER_DATE: '2024-01-01T00:00:00Z' }) }));
+    expect(execMock).not.toHaveBeenCalledWith('git', ['cherry-pick', 'hash2'], expect.anything());
+    expect(core.info).toHaveBeenCalledWith(expect.stringContaining('Applying commit: HASH1'));
+    expect(core.info).toHaveBeenCalledWith(expect.stringContaining('Skipping commit: HASH2'));
+    expect(core.setOutput).toHaveBeenCalledWith('candidate-branch', expect.stringMatching(/^candidate\//));
+});
 
-        await run();
+it('aborts a conflicting cherry-pick, prunes its key and rebuilds without it', async () => {
+    mockGit('hash1|Dev|dev@x|2024-01-01T00:00:00Z|KEY-1: Conflict commit\nhash2|Dev|dev@x|2024-01-02T00:00:00Z|KEY-2: Fine\n', 'hash1');
 
-        // Verify conflict handling logic was triggered
-        expect(core.warning).toHaveBeenCalledWith(expect.stringContaining('Merge conflict on hash1'));
-        expect(exec.exec).toHaveBeenCalledWith('git', ['cherry-pick', '--abort']);
-    });
+    await run();
+
+    expect(core.setFailed).not.toHaveBeenCalled();
+    expect(core.warning).toHaveBeenCalledWith(expect.stringContaining('Merge conflict on HASH1'));
+    expect(execMock).toHaveBeenCalledWith('git', ['cherry-pick', '--abort']);
+    expect(core.info).toHaveBeenCalledWith(expect.stringContaining('Dropped keys: [KEY-1]'));
+    // The rebuild skips KEY-1 and still applies KEY-2.
+    expect(execMock.mock.calls.filter(([, a]) => a[0] === 'cherry-pick' && a[1] === 'hash1')).toHaveLength(1);
+    expect(execMock.mock.calls.filter(([, a]) => a[0] === 'cherry-pick' && a[1] === 'hash2')).toHaveLength(1);
+});
+
+it('rejects configurations with more than one matching strategy', async () => {
+    (core.getInput as jest.Mock).mockImplementation((name: string) => ({ 'prefix-keys': 'A-', 'suffix-keys': '[x]' } as Record<string, string>)[name] ?? '');
+    mockGit('');
+
+    await run();
+
+    expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('EXACTLY ONE'));
 });
