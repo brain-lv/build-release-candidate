@@ -5,14 +5,18 @@ branding:
   color: 'blue'
 inputs:
   prefix-keys:
-    description: 'Comma-separated list of prefixes (e.g., "FEAT-, BUG-")'
+    description: 'Comma-separated prefixes. A family ("CORE-") selects every CORE-<n> ticket; a full ticket ("CORE-123") selects only that ticket and never CORE-1234. Conflicts and failed validation drop the single ticket, never the whole family.'
     required: false
   suffix-keys:
-    description: 'Comma-separated list of suffixes (e.g., "[WIP]")'
+    description: 'Comma-separated suffixes (e.g., "[RC]"). The ticket of each commit is found with ticket-pattern.'
     required: false
   regex-keys:
-    description: 'Comma-separated list of valid Regex patterns (e.g., "[A-Z]+-\d+")'
+    description: 'Comma-separated regex patterns with a capturing group (or named group "key") that extracts the ticket (e.g., "^feat\\((API-\\d+)\\)").'
     required: false
+  ticket-pattern:
+    description: 'Regex that finds a ticket ID in a commit message (suffix keys, dependency detection, release notes).'
+    required: false
+    default: '[A-Z][A-Z0-9_]*-\d+'
   source-branch:
     description: 'The development branch with the new commits'
     required: true
@@ -23,8 +27,12 @@ inputs:
     description: 'GitHub token for triggering workflows and pushing to gh-pages'
     required: true
   test-workflow-id:
-      description: 'Optional: Filename of the workflow to trigger (e.g., test.yml) or local script path. If omitted, validation is skipped.'
-      required: false
+    description: 'Optional: workflow file to dispatch (e.g., test.yml) or a local command. The finished candidate is tested once; on failure the applied commits are bisected and the failing ticket is dropped. If omitted, validation is skipped.'
+    required: false
+  test-timeout-minutes:
+    description: 'Maximum time to wait for one validation workflow run.'
+    required: false
+    default: '60'
   key-url:
     description: 'URL template to make targeted keys clickable (e.g. https://jira.com/browse/{key})'
     required: false
@@ -33,6 +41,18 @@ inputs:
     description: 'Template for branch name. Placeholders: {uuid}, {date}, {time}, {buildnumber}'
     required: false
     default: 'candidate/{uuid}'
+  auto-include-dependencies:
+    description: 'When "true", a conflicting ticket is retried once with the skipped tickets that touched the conflicted files pulled in, before it is dropped.'
+    required: false
+    default: 'false'
+  skip-already-applied:
+    description: 'Skip commits whose change is already on the target branch (git cherry / patch-id), e.g. hand-made backports.'
+    required: false
+    default: 'true'
+  dry-run:
+    description: 'When "true", build and validate but push nothing (no candidate branch, recovery PRs, report, release or Jira updates). Job summary and PR comment are still written.'
+    required: false
+    default: 'false'
   conflict-recovery:
     description: 'When "true", conflicts open a recovery pull request, resolutions are learned once it is merged, and learned resolutions are applied automatically on later builds. Requires pull-requests: write.'
     required: false
@@ -45,9 +65,85 @@ inputs:
     description: 'Prefix for recovery branches: {prefix}/{key}-{sha}-{build}/merge|target|base'
     required: false
     default: 'conflict'
+  request-author-review:
+    description: 'Request a review on new recovery PRs from the GitHub user who authored the conflicting commit.'
+    required: false
+    default: 'true'
+  publish-report:
+    description: 'Publish the HTML + Markdown report and build history to report-branch. Set "false" to keep reports only in the job summary.'
+    required: false
+    default: 'true'
+  report-branch:
+    description: 'Branch that stores reports. "gh-pages" also serves them through GitHub Pages (public on public repos); any other branch (e.g. "build-rc/reports") keeps them as plain files, browsable as Markdown in the repository.'
+    required: false
+    default: 'gh-pages'
+  job-summary:
+    description: 'Write the build summary to the workflow run page.'
+    required: false
+    default: 'true'
+  pr-comment:
+    description: 'On pull_request events, post (and keep updating) a release readiness comment on the pull request.'
+    required: false
+    default: 'true'
+  create-release:
+    description: 'Create a GitHub (pre)release for the candidate branch with the generated release notes.'
+    required: false
+    default: 'false'
+  release-tag:
+    description: 'Tag template for create-release. Placeholders: {uuid}, {date}, {time}, {buildnumber}, {branch}'
+    required: false
+    default: 'rc-{date}-{buildnumber}'
+  release-draft:
+    description: 'Create the release as a draft.'
+    required: false
+    default: 'true'
+  jira-base-url:
+    description: 'Jira base URL (e.g. https://acme.atlassian.net). Enables the Jira integration.'
+    required: false
+  jira-user:
+    description: 'Jira account email (Jira Cloud basic auth). Leave empty to use jira-token as a bearer token (Data Center PAT).'
+    required: false
+  jira-token:
+    description: 'Jira API token or personal access token. Pass it from a secret.'
+    required: false
+  jira-ready-statuses:
+    description: 'Comma-separated Jira statuses that may be released (e.g. "Ready for Release, Done"). Tickets in other statuses are held back. Empty = no status gate.'
+    required: false
+  jira-comment-on-drop:
+    description: 'Comment on Jira tickets that were dropped from the candidate.'
+    required: false
+    default: 'true'
+  jira-drop-transition:
+    description: 'Optional Jira transition name to apply to dropped tickets (e.g. "Blocked").'
+    required: false
+  notify-webhook-url:
+    description: 'Slack or Microsoft Teams incoming webhook URL for a build notification. Pass it from a secret.'
+    required: false
+  notify-webhook-format:
+    description: '"slack" or "teams".'
+    required: false
+    default: 'slack'
+  notify-on:
+    description: '"always", or "problems" to notify only on partial/failed builds.'
+    required: false
+    default: 'always'
 outputs:
   candidate-branch:
     description: 'Name of the pushed release candidate branch'
+  status:
+    description: 'full, partial, failed or empty'
+  applied-tickets:
+    description: 'JSON array of ticket IDs included in the candidate'
+  dropped-tickets:
+    description: 'JSON array of {ticket, reason} for tickets left out (reason: conflict, validation, not-ready)'
+  release-notes:
+    description: 'Generated release notes (Markdown)'
+  release-notes-file:
+    description: 'Path to a file with the release notes'
+  report-url:
+    description: 'URL of the published report (when publish-report is on)'
+  release-url:
+    description: 'URL of the created release (create-release only)'
   auto-resolved:
     description: 'Number of commits applied using learned conflict resolutions (conflict-recovery only)'
   recovery-prs:
